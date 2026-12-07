@@ -1,11 +1,12 @@
 ********************************************************************************
 * CALLAWAY-SANT'ANNA ESTIMATION (PDSI BIN WEATHER CONTROLS)
 * Uses 002 process_data outcomes without constructing or rescaling them.
-* Tables: 2, 2B, 3, 4, 4B, 4C (Table 5 removed)
+* Tables: 2, 2B, 2C, 3, 4, 4B, 4C, 4D, 4E (Table 5 removed)
+* Tables 2C, 4C and 4E use winsorized copies; original outcomes unchanged.
 * PSM: preinsurance, groundwater, combined; 1:1 logit NN without replacement
 * Models: never-treated (default) and not-yet-treated (method(ipw))
 * Tables contain overall ATT from estat simple; PNG event studies from estat event.
-* Common complete-case sample for Tables 2-4C; yield outcomes exempt.
+* Common complete-case sample for Tables 2-4E; yield outcomes exempt.
 * March PDSI bins and prior-five-year FULL-YEAR PDSI bin counts.
 * Neutral (-1 to 1) PDSI bins are excluded as reference categories.
 ********************************************************************************
@@ -18,12 +19,21 @@ local preL -5
 local postL 10
 local match_nn 1
 
-global CS_ESTDIR "${estpath}nov19_2026/CS"
-global CS_FIGDIR "${figpath}nov19_2026/CS"
-cap mkdir "${estpath}nov19_2026"
+* Winsorization thresholds, applied on each outcome's regression scale.
+global CS_WINSOR_LOW  5
+global CS_WINSOR_HIGH 95
+if ($CS_WINSOR_LOW <= 0 | $CS_WINSOR_HIGH >= 100 | ///
+    $CS_WINSOR_LOW >= $CS_WINSOR_HIGH) {
+    di as error "Winsorization percentiles must satisfy 0 < LOW < HIGH < 100."
+    exit 198
+}
+
+global CS_ESTDIR "${estpath}dec6_2026/CS"
+global CS_FIGDIR "${figpath}dec6_2026/CS"
+cap mkdir "${estpath}dec6_2026"
 cap mkdir "$CS_ESTDIR"
-cap mkdir "${figpath}nov19_2026"
-cap mkdir "${figpath}nov19_2026/CS"
+cap mkdir "${figpath}dec6_2026"
+cap mkdir "${figpath}dec6_2026/CS"
 cap mkdir "$CS_FIGDIR"
 
 * Remove any Table 5 exports left by older runs in the target directories.
@@ -88,7 +98,7 @@ global psm_preL `preL'
 global psm_postL `postL'
 
 ********************************************************************************
-* Common complete-case estimation sample for Tables 2-4C only.
+* Common complete-case estimation sample for Tables 2-4E only.
 * Do not let either yield outcome restrict other outcomes' samples.
 * Matching is constructed from the original, unrestricted pre-treatment panel.
 ********************************************************************************
@@ -101,7 +111,7 @@ local sample_regressors drill_mor irr_acres_mor ///
 egen byte __missing_main = rowmiss(`main_outcomes' `sample_regressors')
 gen byte common_sample = (__missing_main == 0)
 drop __missing_main
-label var common_sample "Complete data for Tables 2-4C, excluding yields"
+label var common_sample "Complete data for Tables 2-4E, excluding yields"
 quietly count if common_sample
 noi di as text "CS complete-case county-year observations before matching: " ///
     as result %12.0fc r(N)
@@ -217,7 +227,7 @@ program define cs_run_one, rclass
     local N = e(N)
     * CS-DiD can exclude observations internally; verify the effective N.
     * This reference is reset separately for each comparison-group variant.
-    local is_yield = inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield")
+    local is_yield = inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield", "irr_corn_ln_yield_w")
     if !`is_yield' {
         if $CS_EXPECT_N < 0 {
             global CS_EXPECT_N = `N'
@@ -255,28 +265,54 @@ program define cs_run_one, rclass
     return scalar N   = `N'
 end
 
-* For each matching design produce six tables for both control-group variants.
+* Compute cutoffs within the matched complete-case input panel, excluding
+* missing outcomes (including missing yields). Use identical cutoffs for
+* both CS comparison-group variants; internal group-time samples may differ.
+cap program drop cs_winsor
+program define cs_winsor
+    syntax , DV(name)
+    quietly _pctile `dv' if !missing(`dv'), p($CS_WINSOR_LOW $CS_WINSOR_HIGH)
+    local lo = r(r1)
+    local hi = r(r2)
+    gen double `dv'_w = min(max(`dv', `lo'), `hi') if !missing(`dv')
+    label var `dv'_w "Winsorized `dv'"
+end
+
+* For each matching design produce nine tables for both control-group variants.
 cap program drop cs_run_tables
 program define cs_run_tables
     syntax , MATCHSLUG(string) MATCHLAB(string)
 
+    foreach outcome in irr_corn_ln_ins_acres irr_corn_ln_yield irr_corn_cov_level ///
+        irr_corn_ln_liab irr_corn_total_cost irr_corn_prem irr_corn_sub ///
+        irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub {
+        cs_winsor, dv(`outcome')
+    }
+
     foreach design in never notyet {
         global CS_EXPECT_N = -1
-        foreach table in 2 2B 3 4 4B 4C {
+        foreach table in 2 2B 2C 3 4 4B 4C 4D 4E {
             local dvs ""
             if "`table'" == "2"  local dvs "irr_corn_ln_ins_acres irr_corn_ln_yield irr_corn_cov_level irr_corn_ln_liab"
             if "`table'" == "2B" local dvs "irr_corn_ins_acres irr_corn_yield irr_corn_cov_level irr_corn_liab"
+            if "`table'" == "2C" local dvs "irr_corn_ln_ins_acres_w irr_corn_ln_yield_w irr_corn_cov_level_w irr_corn_ln_liab_w"
             if "`table'" == "3"  local dvs "irr_corn_mean_rp irr_corn_cpl irr_corn_ppl irr_corn_spl"
             if "`table'" == "4"  local dvs "irr_corn_total_cost irr_corn_prem irr_corn_sub"
             if "`table'" == "4B" local dvs "irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub"
-            if "`table'" == "4C" local dvs "irr_corn_cost_pia irr_corn_prem_pia irr_corn_sub_pia"
+            if "`table'" == "4C" local dvs "irr_corn_total_cost_w irr_corn_prem_w irr_corn_sub_w"
+            if "`table'" == "4D" local dvs "irr_corn_cost_pia irr_corn_prem_pia irr_corn_sub_pia"
+            if "`table'" == "4E" local dvs "irr_corn_ln_total_cost_w irr_corn_ln_prem_w irr_corn_ln_sub_w"
+
+            local winsor = inlist("`table'", "2C", "4C", "4E")
+            local winsor_caption ""
+            if `winsor' local winsor_caption "; winsorized at $CS_WINSOR_LOW/$CS_WINSOR_HIGH percentiles"
 
             local k : word count `dvs'
             local tablefile "$CS_ESTDIR/CS_table`table'_`matchslug'_`design'.tex"
             tempname fh
             file open `fh' using "`tablefile'", write text replace
             file write `fh' "\begin{table}[!htbp]" _n "\centering" _n
-            file write `fh' "\caption{Callaway--Sant'Anna: Table `table' (`matchlab'; `design')}" _n
+            file write `fh' "\caption{Callaway--Sant'Anna: Table `table' (`matchlab'; `design'`winsor_caption')}" _n
             file write `fh' "\begin{tabular}{l*{`k'}{c}}" _n "\hline\hline" _n
             file write `fh' "Outcome"
             foreach dv of local dvs {
@@ -313,6 +349,9 @@ program define cs_run_tables
             file write `fh' "Notes: Overall ATT from estat simple; county-clustered standard errors. "
             file write `fh' "Treatment cohort: cs_did2. Matched sample: `matchlab'. "
             file write `fh' "Comparison group: `design'. "
+            if `winsor' {
+                file write `fh' "Outcomes capped at the $CS_WINSOR_LOW and $CS_WINSOR_HIGH percentiles of nonmissing outcomes in the matched complete-case input panel, on the regression scale. "
+            }
             file write `fh' "Controls: drilling, irrigated acres, lagged precipitation, "
             file write `fh' "five-year precipitation, lagged maximum temperature, "
             file write `fh' "five-year maximum temperature, March PDSI bin indicators, "

@@ -1,14 +1,14 @@
 ********************************************************************************
 * Matched county-year DiD regressions -- UPDATED WEATHER CONTROLS
-* Tables 2, 2B, 3, 4, 4B, 4C
+* Tables 2, 2B, 2C, 3, 4, 4B, 4C, 4D, 4E
 *
 * Reads outcome variables already created in 002 process_data.do.
-* No dependent variables are generated, replaced, renamed, or rescaled here.
+* Original dependent variables remain unchanged; Tables 2C, 4C and 4E use winsorized copies.
 *
 * Matching: pre-insurance / groundwater / joint matching (1:1 logit PSM)
 * Estimation: reghdfe with county FE, state-specific linear trends, clustered by county
 * Estimates three specifications per outcome; exports full-control spec (1).
-* Common complete-case sample for Tables 2-4C; yield exempt.
+* Common complete-case sample for Tables 2-4E; yield exempt.
 * PDSI controls: March bins and previous-5-full-year bin counts (neutral reference).
 * Table 5 is not estimated and its outcome variables do not restrict the sample.
 * Verify identical effective reghdfe samples for all non-yield models.
@@ -18,8 +18,18 @@ clear all
 set more off
 
 local match_nn 1
-global DIDPSM_OUTDIR "${estpath}nov19_2026/DiD"
-cap mkdir "${estpath}nov19_2026"
+
+* Tables 2C, 4C and 4E: winsorize outcomes at these percentiles.
+* Adjust here if a different two-sided winsorization is desired.
+global DIDPSM_WINSOR_LOW  5
+global DIDPSM_WINSOR_HIGH 95
+if ($DIDPSM_WINSOR_LOW <= 0 | $DIDPSM_WINSOR_HIGH >= 100 | ///
+    $DIDPSM_WINSOR_LOW >= $DIDPSM_WINSOR_HIGH) {
+    di as error "Winsorization percentiles must satisfy 0 < LOW < HIGH < 100."
+    exit 198
+}
+global DIDPSM_OUTDIR "${estpath}dec6_2026/DiD"
+cap mkdir "${estpath}dec6_2026"
 cap mkdir "$DIDPSM_OUTDIR"
 
 * Remove any Table 5 LaTeX files left by earlier versions of this do-file.
@@ -88,7 +98,7 @@ global controls_irr_corn_ac `controls_irr_corn_ac'
 global controls_irr_corn_no_st `controls_irr_corn_no_st'
 
 ********************************************************************************
-* 2A. Define common complete-case sample for Tables 2-4C only
+* 2A. Define common complete-case sample for Tables 2-4E only
 *
 * Table 5 outcomes are deliberately NOT in outcome_vars or the restriction.
 * Yield outcomes are excluded from sample selection, so their N can be lower.
@@ -101,11 +111,11 @@ local common_regressors allocation drill_mor irr_acres_mor `weather_controls' //
 
 egen byte main_sample_missing = rowmiss(`main_outcomes' `common_regressors')
 gen byte common_sample = (main_sample_missing == 0)
-label var common_sample "Complete data for Tables 2-4C, excluding yields"
+label var common_sample "Complete data for Tables 2-4E, excluding yields"
 drop main_sample_missing
 
 quietly count if common_sample == 1
-display as text "Tables 2-4C complete-case rows (before matching): " ///
+display as text "Tables 2-4E complete-case rows (before matching): " ///
     as result %12.0fc r(N)
 
 ********************************************************************************
@@ -200,7 +210,7 @@ program define didpsm_reg3
 
     * Every non-yield regression must retain exactly the pre-established
     * post-matching sample. Yield models are allowed to have a smaller N.
-    local is_yield = inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield")
+    local is_yield = inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield", "irr_corn_ln_yield_w")
 
     eststo `prefix'1: reghdfe `dv' $controls_irr_corn_ac, vce(cluster fips) absorb(fips)
     if !`is_yield' {
@@ -245,6 +255,22 @@ program define didpsm_reg3
     }
 end
 
+* Winsorize on the actual full-control estimation sample for each outcome.
+* For non-yield outcomes this is the fixed common sample; for yield, exclude
+* missing outcomes and any additional singleton rows. Keep missing values missing.
+cap program drop didpsm_winsor
+program define didpsm_winsor
+    syntax , DV(name)
+    tempvar eligible
+    quietly reghdfe `dv' $controls_irr_corn_ac, vce(cluster fips) absorb(fips)
+    quietly gen byte `eligible' = e(sample)
+    quietly _pctile `dv' if `eligible', p($DIDPSM_WINSOR_LOW $DIDPSM_WINSOR_HIGH)
+    local winsor_lo = r(r1)
+    local winsor_hi = r(r2)
+    gen double `dv'_w = min(max(`dv', `winsor_lo'), `winsor_hi') if !missing(`dv')
+    label var `dv'_w "Winsorized `dv'"
+end
+
 cap program drop export_didpsm_table
 program define export_didpsm_table
     syntax anything(name=mods) , USING(string) TITLE(string) MATCHLAB(string) MTITLES(string)
@@ -282,7 +308,7 @@ program define run_didpsm_tables
     display as text "`matchslug': fixed non-yield sample N = " ///
         as result %12.0fc $DIDPSM_EXPECT_N
 
-    * TABLE 2: Agricultural outcomes: logged acreage and yield, coverage in levels
+    * TABLE 2: Agricultural outcomes: logged acreage, yield and liability, coverage in levels
     eststo clear
     didpsm_reg3, dv(irr_corn_ln_ins_acres) prefix(a)
     didpsm_reg3, dv(irr_corn_ln_yield) prefix(b)
@@ -291,7 +317,7 @@ program define run_didpsm_tables
     export_didpsm_table ///
         a1 b1 c1 d1, ///
         using("$DIDPSM_OUTDIR/DID_table2_`matchslug'.tex") ///
-        title("Matched DiD: Agricultural outcomes: logged acreage and yield, coverage in levels") ///
+        title("Matched DiD: Agricultural outcomes: logged acreage, yield and liability, coverage in levels") ///
         matchlab("`matchlab'") ///
         mtitles(`"Ln(Insured acres)"' `"Ln(Yield)"' `"Coverage level"' `"Ln(Liability)"')
 
@@ -307,6 +333,23 @@ program define run_didpsm_tables
         title("Matched DiD: Agricultural outcomes: all levels") ///
         matchlab("`matchlab'") ///
         mtitles(`"Insured acres"' `"Yield"' `"Coverage level"' `"Liability"')
+
+
+    * TABLE 2C: Winsorized alternative to Table 2 (on the regression scale).
+    foreach outcome in irr_corn_ln_ins_acres irr_corn_ln_yield irr_corn_cov_level irr_corn_ln_liab {
+        didpsm_winsor, dv(`outcome')
+    }
+    eststo clear
+    didpsm_reg3, dv(irr_corn_ln_ins_acres_w) prefix(a)
+    didpsm_reg3, dv(irr_corn_ln_yield_w) prefix(b)
+    didpsm_reg3, dv(irr_corn_cov_level_w) prefix(c)
+    didpsm_reg3, dv(irr_corn_ln_liab_w) prefix(d)
+    export_didpsm_table ///
+        a1 b1 c1 d1, ///
+        using("$DIDPSM_OUTDIR/DID_table2C_`matchslug'.tex") ///
+        title("Matched DiD: Winsorized agricultural outcomes (logged acreage, yield and liability; coverage in levels); $DIDPSM_WINSOR_LOW/$DIDPSM_WINSOR_HIGH percentiles") ///
+        matchlab("`matchlab'") ///
+        mtitles(`"Ln(Insured acres)"' `"Ln(Yield)"' `"Coverage level"' `"Ln(Liability)"')
 
     * TABLE 3: Insurance rates and liability-adjusted costs
     eststo clear
@@ -345,17 +388,52 @@ program define run_didpsm_tables
         matchlab("`matchlab'") ///
         mtitles(`"Ln(Total policy cost)"' `"Ln(Producer premium)"' `"Ln(Government subsidy)"')
 
-    * TABLE 4C: Insurance expenditures per insured acre (dollars per acre)
+    * TABLE 4C: Alternative Table 4, with dependent variables winsorized.
+    * Calculate cutoffs within the fixed post-matching estimation sample for
+    * each matching design. Cap (do not drop) values beyond the two percentiles.
+    * Original dollar outcomes and all other tables are left unchanged.
+    foreach outcome in irr_corn_total_cost irr_corn_prem irr_corn_sub {
+        didpsm_winsor, dv(`outcome')
+    }
+
+    eststo clear
+    didpsm_reg3, dv(irr_corn_total_cost_w) prefix(a)
+    didpsm_reg3, dv(irr_corn_prem_w) prefix(b)
+    didpsm_reg3, dv(irr_corn_sub_w) prefix(c)
+    export_didpsm_table ///
+        a1 b1 c1, ///
+        using("$DIDPSM_OUTDIR/DID_table4C_`matchslug'.tex") ///
+        title("Matched DiD: Total expenditures winsorized at $DIDPSM_WINSOR_LOW/$DIDPSM_WINSOR_HIGH percentiles (dollars)") ///
+        matchlab("`matchlab'") ///
+        mtitles(`"Winsorized total policy cost"' `"Winsorized producer premium"' `"Winsorized government subsidy"')
+
+    * TABLE 4D: Insurance expenditures per insured acre (previously Table 4C)
     eststo clear
     didpsm_reg3, dv(irr_corn_cost_pia) prefix(a)
     didpsm_reg3, dv(irr_corn_prem_pia) prefix(b)
     didpsm_reg3, dv(irr_corn_sub_pia) prefix(c)
     export_didpsm_table ///
         a1 b1 c1, ///
-        using("$DIDPSM_OUTDIR/DID_table4C_`matchslug'.tex") ///
+        using("$DIDPSM_OUTDIR/DID_table4D_`matchslug'.tex") ///
         title("Matched DiD: Insurance expenditures per insured acre (dollars per acre)") ///
         matchlab("`matchlab'") ///
         mtitles(`"Total cost per insured acre"' `"Premium per insured acre"' `"Subsidy per insured acre"')
+
+    * TABLE 4E: Winsorized alternative to Table 4B (on the regression scale).
+    foreach outcome in irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub {
+        didpsm_winsor, dv(`outcome')
+    }
+    eststo clear
+    didpsm_reg3, dv(irr_corn_ln_total_cost_w) prefix(a)
+    didpsm_reg3, dv(irr_corn_ln_prem_w) prefix(b)
+    didpsm_reg3, dv(irr_corn_ln_sub_w) prefix(c)
+    export_didpsm_table ///
+        a1 b1 c1, ///
+        using("$DIDPSM_OUTDIR/DID_table4E_`matchslug'.tex") ///
+        title("Matched DiD: Winsorized logged total insurance expenditures; $DIDPSM_WINSOR_LOW/$DIDPSM_WINSOR_HIGH percentiles") ///
+        matchlab("`matchlab'") ///
+        mtitles(`"Ln(Total policy cost)"' `"Ln(Producer premium)"' `"Ln(Government subsidy)"')
+
 
 
 end

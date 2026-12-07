@@ -1,13 +1,14 @@
 ********************************************************************************
-* CDH matched county-year DiD: Tables 2, 2B, 3, 4, 4B, 4C
+* CDH matched county-year DiD: Tables 2, 2B, 2C, 3, 4, 4B, 4C, 4D, 4E
 *
 * Based on 006_03 CDH_regressions_w_PSM(7).do.
 * Uses did_multiplegt_stat with continuous allocation, switchers vs stayers,
 * county clustering, a one-period placebo, and 1:1 PSM samples.
 * Both specifications are estimated: nocontrols and controls.
-* Outcomes are READ from the processing script; never recreated or rescaled.
+* Original outcomes are read from the processing script; winsorized copies
+* are generated within each matched complete-case input panel.
 *
-* Tables and run logs: ${estpath}nov19_2026/CDH/
+* Tables and run logs: ${estpath}dec6_2026/CDH/
 * Figure exports are not included: the source uses graph_off and does not
 * estimate a dynamic event-study specification.
 ********************************************************************************
@@ -16,6 +17,14 @@ clear all
 set more off
 local match_nn 1
 local treatvar allocation
+* Winsorization thresholds on each outcome's regression scale.
+global CDH_WINSOR_LOW  5
+global CDH_WINSOR_HIGH 95
+if ($CDH_WINSOR_LOW <= 0 | $CDH_WINSOR_HIGH >= 100 | ///
+    $CDH_WINSOR_LOW >= $CDH_WINSOR_HIGH) {
+    di as error "Winsorization percentiles must satisfy 0 < LOW < HIGH < 100."
+    exit 198
+}
 * PDSI controls: four March-bin indicators and four prior-five-year
 * annual-PDSI bin counts. The [-1, 1) category is omitted as the
 * reference group in both sets, avoiding perfect collinearity.
@@ -36,8 +45,8 @@ local cdh_outcomes ///
     irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub ///
     irr_corn_cost_pia irr_corn_prem_pia irr_corn_sub_pia
 
-* Outcomes for Tables 2-4C, excluding yield outcomes in column 2 of
-* Tables 2 and 2B. All of these are required to be nonmissing for every
+* Outcomes for Tables 2-4E, excluding yield outcomes in column 2 of
+* Tables 2, 2B and 2C. All of these are required to be nonmissing for every
 * non-yield CDH model (both nocontrols and controls specifications).
 local cdh_common_outcomes ///
     irr_corn_ln_ins_acres irr_corn_cov_level irr_corn_ln_liab ///
@@ -47,8 +56,8 @@ local cdh_common_outcomes ///
     irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub ///
     irr_corn_cost_pia irr_corn_prem_pia irr_corn_sub_pia
 
-global CDH_OUTDIR "${estpath}nov19_2026/CDH"
-capture mkdir "${estpath}nov19_2026"
+global CDH_OUTDIR "${estpath}dec6_2026/CDH"
+capture mkdir "${estpath}dec6_2026"
 capture mkdir "$CDH_OUTDIR"
 
 capture which psmatch2
@@ -83,7 +92,7 @@ local cdh_required `cdh_common_outcomes' `cdh_controls' fips year `treatvar'
 egen byte __cdh_missing = rowmiss(`cdh_required')
 gen byte cdh_common_sample = (__cdh_missing == 0)
 drop __cdh_missing
-label var cdh_common_sample "Complete-case CDH sample, all non-yield outcomes and controls (Tables 2-4C)"
+label var cdh_common_sample "Complete-case CDH sample, all non-yield outcomes and controls (Tables 2-4E)"
 quietly count if cdh_common_sample
 if r(N) == 0 {
     di as error "CDH common sample is empty. Check outcomes and controls."
@@ -214,7 +223,7 @@ program define run_cdh_one
         * must be identical for every non-yield outcome and both specifications.
         * did_multiplegt_stat may still report a smaller estimator-specific N
         * due to switcher/stayer and panel eligibility rules.
-        if !inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield") {
+        if !inlist("`dv'", "irr_corn_ln_yield", "irr_corn_yield", "irr_corn_ln_yield_w") {
             if `N_enter' != $CDH_MATCH_N {
                 di as error "Non-yield model input N differs from common matched sample N."
                 exit 459
@@ -361,9 +370,34 @@ program define run_cdh_one
     post `statuspost' ("`matchslug'") ("`dv'") ("`spec'") (`rc') (`estimate') (`se') (`pval') (`Nobs') (`Nswitch') (`placebo') (`placebo_se') ("`logfile'")
 end
 
+* Create winsorized copies once per matched input panel, shared across
+* controls and nocontrols. Missing values remain missing; no rows are dropped.
+cap program drop cdh_winsor
+program define cdh_winsor
+    syntax , DV(name)
+    quietly count if !missing(`dv')
+    if r(N) == 0 {
+        gen double `dv'_w = .
+    }
+    else {
+        quietly _pctile `dv' if !missing(`dv'), p($CDH_WINSOR_LOW $CDH_WINSOR_HIGH)
+        local lo = r(r1)
+        local hi = r(r2)
+        gen double `dv'_w = min(max(`dv', `lo'), `hi') if !missing(`dv')
+    }
+    label var `dv'_w "Winsorized `dv'"
+end
+
 cap program drop run_cdh_sample
 program define run_cdh_sample
     syntax , MATCHSLUG(string) TREATVAR(string) OUTCOMES(string) CONTROLS(string) STATUSPOST(name)
+
+    foreach y in irr_corn_ln_ins_acres irr_corn_ln_yield irr_corn_cov_level ///
+        irr_corn_ln_liab irr_corn_total_cost irr_corn_prem irr_corn_sub ///
+        irr_corn_ln_total_cost irr_corn_ln_prem irr_corn_ln_sub {
+        cdh_winsor, dv(`y')
+        local outcomes `outcomes' `y'_w
+    }
 
     foreach y of local outcomes {
         run_cdh_one, dv(`y') matchslug(`matchslug') spec(nocontrols) ///
@@ -450,6 +484,10 @@ program define export_cdh_table
 
     local ncols : word count `outcomes'
     local BS = char(92)
+    local winsor_note ""
+    if strpos("`outcomes'", "_w") {
+        local winsor_note " Outcomes capped at the $CDH_WINSOR_LOW and $CDH_WINSOR_HIGH percentiles of nonmissing outcomes in the matched complete-case input panel, on the regression scale."
+    }
 
     tempfile cdh_current
     save `cdh_current', replace
@@ -561,7 +599,7 @@ program define export_cdh_table
     file write fh `"`BS'bottomrule"' _n
     file write fh `"`BS'end{tabular}}"' _n
     file write fh `"`BS'vspace{0.15cm}"' _n
-    file write fh `"`BS'parbox{0.95`BS'textwidth}{`BS'footnotesize Notes: Standard errors clustered at the county level in parentheses. The treatment is the continuous GQR allocation share. Estimates are from did`BS'_multiplegt`BS'_stat and use the `spec' specification in the `matchlab' matched sample. The one-period placebo compares pre-switch trends for switchers and stable counties when available. $^{*}$ p$<$0.10, $^{**}$ p$<$0.05, $^{***}$ p$<$0.01.}"' _n
+    file write fh `"`BS'parbox{0.95`BS'textwidth}{`BS'footnotesize Notes: Standard errors clustered at the county level in parentheses. The treatment is the continuous GQR allocation share. Estimates are from did`BS'_multiplegt`BS'_stat and use the `spec' specification in the `matchlab' matched sample. The one-period placebo compares pre-switch trends for switchers and stable counties when available.`winsor_note' $^{*}$ p$<$0.10, $^{**}$ p$<$0.05, $^{***}$ p$<$0.01.}"' _n
     file write fh `"`BS'end{sidewaystable}"' _n
     file close fh
 
@@ -578,13 +616,19 @@ program define export_cdh_family_tables
             outcomes("irr_corn_ln_ins_acres irr_corn_ln_yield irr_corn_cov_level irr_corn_ln_liab") ///
             mtitles(`"Ln(Insured acres)"' `"Ln(Yield)"' `"Coverage level"' `"Ln(Liability)"') ///
             using("$CDH_OUTDIR/CDH_table2_`matchslug'_`spec'.tex") ///
-            title(`"CDH matched DiD: Logged acreage and yield; coverage in levels"') ///
+            title(`"CDH matched DiD: Logged acreage, yield and liability; coverage in levels"') ///
             matchlab(`"`matchlab'"') spec("`spec'")
         export_cdh_table, ///
             outcomes("irr_corn_ins_acres irr_corn_yield irr_corn_cov_level irr_corn_liab") ///
             mtitles(`"Insured acres"' `"Yield"' `"Coverage level"' `"Liability"') ///
             using("$CDH_OUTDIR/CDH_table2B_`matchslug'_`spec'.tex") ///
             title(`"CDH matched DiD: Agricultural outcomes in levels"') ///
+            matchlab(`"`matchlab'"') spec("`spec'")
+        export_cdh_table, ///
+            outcomes("irr_corn_ln_ins_acres_w irr_corn_ln_yield_w irr_corn_cov_level_w irr_corn_ln_liab_w") ///
+            mtitles(`"Ln(Insured acres)"' `"Ln(Yield)"' `"Coverage level"' `"Ln(Liability)"') ///
+            using("$CDH_OUTDIR/CDH_table2C_`matchslug'_`spec'.tex") ///
+            title(`"CDH matched DiD: Logged acreage, yield and liability; coverage in levels; winsorized at $CDH_WINSOR_LOW/$CDH_WINSOR_HIGH percentiles"') ///
             matchlab(`"`matchlab'"') spec("`spec'")
         export_cdh_table, ///
             outcomes("irr_corn_mean_rp irr_corn_cpl irr_corn_ppl irr_corn_spl") ///
@@ -605,10 +649,22 @@ program define export_cdh_family_tables
             title(`"CDH matched DiD: Logged total insurance expenditures"') ///
             matchlab(`"`matchlab'"') spec("`spec'")
         export_cdh_table, ///
+            outcomes("irr_corn_total_cost_w irr_corn_prem_w irr_corn_sub_w") ///
+            mtitles(`"Total cost"' `"Producer premium"' `"Government subsidy"') ///
+            using("$CDH_OUTDIR/CDH_table4C_`matchslug'_`spec'.tex") ///
+            title(`"CDH matched DiD: Total insurance expenditures; winsorized at $CDH_WINSOR_LOW/$CDH_WINSOR_HIGH percentiles"') ///
+            matchlab(`"`matchlab'"') spec("`spec'")
+        export_cdh_table, ///
             outcomes("irr_corn_cost_pia irr_corn_prem_pia irr_corn_sub_pia") ///
             mtitles(`"Cost/insured acre"' `"Premium/insured acre"' `"Subsidy/insured acre"') ///
-            using("$CDH_OUTDIR/CDH_table4C_`matchslug'_`spec'.tex") ///
+            using("$CDH_OUTDIR/CDH_table4D_`matchslug'_`spec'.tex") ///
             title(`"CDH matched DiD: Insurance expenditure per insured acre"') ///
+            matchlab(`"`matchlab'"') spec("`spec'")
+        export_cdh_table, ///
+            outcomes("irr_corn_ln_total_cost_w irr_corn_ln_prem_w irr_corn_ln_sub_w") ///
+            mtitles(`"Ln(Total cost)"' `"Ln(Premium)"' `"Ln(Subsidy)"') ///
+            using("$CDH_OUTDIR/CDH_table4E_`matchslug'_`spec'.tex") ///
+            title(`"CDH matched DiD: Logged total insurance expenditures; winsorized at $CDH_WINSOR_LOW/$CDH_WINSOR_HIGH percentiles"') ///
             matchlab(`"`matchlab'"') spec("`spec'")
     restore
 end
@@ -618,6 +674,227 @@ foreach s in nocontrols controls {
     export_cdh_family_tables, matchslug(psm_groundwater) matchlab("Groundwater") spec(`s')
     export_cdh_family_tables, matchslug(psm_both) matchlab("Pre-treatment insurance and groundwater") spec(`s')
 }
+********************************************************************************
+* 6. PDSI bins as predictors of county GQR allocation share
+*
+* The CDH switcher-stayer command estimates the effect of allocation on an
+* outcome; it does not report separate slope coefficients for multiple PDSI
+* predictors. These auxiliary TWO-WAY FIXED-EFFECTS regressions instead put
+* allocation on the LHS, with county and year FE and county-clustered SEs.
+* They use the SAME three 1:1 matched, common-case panels as the CDH tables.
+*
+* Two outputs (each with one column per matched sample):
+*   PDSI_bin_table_nocontrols.tex / .csv
+*   PDSI_bin_table_controls.tex   / .csv
+* All 8 identified PDSI coefficients are exported, plus reference categories
+* identified in the LaTeX tables. The [-1,1) bin is the reference in each
+* PDSI family; all 5 indicators/counts cannot be included with fixed effects.
+********************************************************************************
+local pdsi_bins ///
+    pdsi_march_lt_neg3 pdsi_march_neg3_to_neg1 ///
+    pdsi_march_pos1_to_3 pdsi_march_gt_3 ///
+    pdsi_prev5_n_lt_neg3 pdsi_prev5_n_neg3_to_neg1 ///
+    pdsi_prev5_n_pos1_to_3 pdsi_prev5_n_gt_3
+
+* Retain ALL non-PDSI controls used in the existing CDH controls specification.
+local pdsi_other_controls : list cdh_controls - pdsi_bins
+
+tempname pdsipost
+postfile `pdsipost' str20 matchslug str12 spec str35 pdsi_bin ///
+    double coef se pval N N_counties int rc ///
+    using "$CDH_OUTDIR/PDSI_bin_estimates.dta", replace
+
+capture log close pdsi_bin_log
+log using "$CDH_OUTDIR/PDSI_bin_table_models.smcl", replace name(pdsi_bin_log)
+
+foreach matchslug in psm_preinsurance psm_groundwater psm_both {
+    use `panel_master', clear
+    if "`matchslug'" == "psm_preinsurance" {
+        merge m:1 fips using `county_match_rp', keep(3) nogen
+    }
+    else if "`matchslug'" == "psm_groundwater" {
+        merge m:1 fips using `county_match_st', keep(3) nogen
+    }
+    else {
+        merge m:1 fips using `county_match_both', keep(3) nogen
+    }
+    keep if cdh_common_sample == 1
+    xtset fips year
+
+    foreach spec in nocontrols controls {
+        local rhs `pdsi_bins'
+        if "`spec'" == "controls" local rhs `rhs' `pdsi_other_controls'
+
+        di as text "============================================================"
+        di as text "GQR allocation share on PDSI bins: `matchslug' / `spec'"
+        di as text "County and year fixed effects; county-clustered SEs"
+        di as text "============================================================"
+        capture noisily xtreg allocation `rhs' i.year, fe vce(cluster fips)
+        local rc = _rc
+        local model_N = .
+        local model_Ncounties = .
+        if `rc' == 0 {
+            local model_N = e(N)
+            local model_Ncounties = e(N_g)
+        }
+        else di as error "PDSI regression failed (`matchslug', `spec'): return code `rc'"
+
+        foreach term of local pdsi_bins {
+            local b = .
+            local s = .
+            local p = .
+            if `rc' == 0 {
+                capture local b = _b[`term']
+                capture local s = _se[`term']
+                * If Stata omitted a category (collinearity), do NOT report a
+                * fabricated zero coefficient or zero standard error.
+                if !missing(`s') & `s' > 0 & !missing(`b') {
+                    local p = 2*ttail(e(df_r), abs(`b'/`s'))
+                    if missing(`p') local p = 2*normal(-abs(`b'/`s'))
+                }
+                else {
+                    local b = .
+                    local s = .
+                }
+            }
+            post `pdsipost' ("`matchslug'") ("`spec'") ("`term'") ///
+                (`b') (`s') (`p') (`model_N') (`model_Ncounties') (`rc')
+        }
+    }
+}
+log close pdsi_bin_log
+postclose `pdsipost'
+
+* Exports are intentionally dependency-free (no esttab/estout required).
+cap program drop export_pdsi_bin_table
+program define export_pdsi_bin_table
+    syntax , SPEC(string)
+
+    preserve
+        use "$CDH_OUTDIR/PDSI_bin_estimates.dta", clear
+        keep if spec == "`spec'"
+        export delimited using "$CDH_OUTDIR/PDSI_bin_table_`spec'.csv", replace
+        tempfile pdsi_table_results
+        save `pdsi_table_results', replace
+
+        local BS = char(92)
+        local control_label "PDSI bins only"
+        if "`spec'" == "controls" local control_label "PDSI bins and other CDH controls"
+
+        file open pf using "$CDH_OUTDIR/PDSI_bin_table_`spec'.tex", write replace
+        file write pf `"`BS'begin{table}[htbp]"' _n
+        file write pf `"`BS'centering"' _n
+        file write pf `"`BS'caption{PDSI bins and county GQR allocation share: `control_label'}"' _n
+        file write pf `"`BS'label{tab:PDSI_bin_`spec'}"' _n
+        file write pf `"`BS'begin{tabular}{lccc}"' _n
+        file write pf `"`BS'toprule"' _n
+        file write pf `" & Pre-treatment insurance & Groundwater & Both `BS'`BS'"' _n
+        file write pf `"`BS'midrule"' _n
+
+        * Two reference rows are included to show ALL five bins for each
+        * family; the reference is a normalization, not an estimated effect.
+        local display_bins ///
+            pdsi_march_lt_neg3 pdsi_march_neg3_to_neg1 ///
+            __march_reference pdsi_march_pos1_to_3 pdsi_march_gt_3 ///
+            pdsi_prev5_n_lt_neg3 pdsi_prev5_n_neg3_to_neg1 ///
+            __prev5_reference pdsi_prev5_n_pos1_to_3 pdsi_prev5_n_gt_3
+
+        foreach term of local display_bins {
+            if "`term'" == "pdsi_march_lt_neg3" {
+                file write pf `"`BS'multicolumn{4}{l}{`BS'textit{March PDSI (indicators)}} `BS'`BS'"' _n
+                file write pf `"`BS'addlinespace[2pt]"' _n
+            }
+            if "`term'" == "pdsi_prev5_n_lt_neg3" {
+                file write pf `"`BS'addlinespace[5pt]"' _n
+                file write pf `"`BS'multicolumn{4}{l}{`BS'textit{PDSI in previous five years (year counts)}} `BS'`BS'"' _n
+                file write pf `"`BS'addlinespace[2pt]"' _n
+            }
+
+            local rowlabel ""
+            if "`term'" == "pdsi_march_lt_neg3"       local rowlabel "PDSI below -3"
+            if "`term'" == "pdsi_march_neg3_to_neg1"  local rowlabel "PDSI -3 to -1"
+            if "`term'" == "__march_reference"       local rowlabel "PDSI -1 to 1 (reference)"
+            if "`term'" == "pdsi_march_pos1_to_3"     local rowlabel "PDSI 1 to 3"
+            if "`term'" == "pdsi_march_gt_3"          local rowlabel "PDSI above 3"
+            if "`term'" == "pdsi_prev5_n_lt_neg3"     local rowlabel "PDSI below -3"
+            if "`term'" == "pdsi_prev5_n_neg3_to_neg1" local rowlabel "PDSI -3 to -1"
+            if "`term'" == "__prev5_reference"       local rowlabel "PDSI -1 to 1 (reference)"
+            if "`term'" == "pdsi_prev5_n_pos1_to_3"   local rowlabel "PDSI 1 to 3"
+            if "`term'" == "pdsi_prev5_n_gt_3"        local rowlabel "PDSI above 3"
+
+            local brow "`rowlabel'"
+            local srow ""
+            foreach matched in psm_preinsurance psm_groundwater psm_both {
+                local bstr "--"
+                local sstr ""
+                if inlist("`term'", "__march_reference", "__prev5_reference") {
+                    local bstr "Ref."
+                }
+                else {
+                    use `pdsi_table_results', clear
+                    keep if matchslug == "`matched'" & pdsi_bin == "`term'"
+                    quietly summarize coef, meanonly
+                    if r(N) > 0 & !missing(r(mean)) {
+                        local bstr : display %9.3f r(mean)
+                        local bstr = strtrim("`bstr'")
+                        quietly summarize pval, meanonly
+                        if r(N) > 0 & !missing(r(mean)) {
+                            if r(mean) < 0.01 local bstr `"`bstr'$^{***}$"'
+                            else if r(mean) < 0.05 local bstr `"`bstr'$^{**}$"'
+                            else if r(mean) < 0.10 local bstr `"`bstr'$^{*}$"'
+                        }
+                        quietly summarize se, meanonly
+                        if r(N) > 0 & !missing(r(mean)) {
+                            local sstr : display %9.3f r(mean)
+                            local sstr = strtrim("`sstr'")
+                            local sstr "(`sstr')"
+                        }
+                    }
+                }
+                local brow `"`brow' & `bstr'"'
+                local srow `"`srow' & `sstr'"'
+            }
+            file write pf `"`brow' `BS'`BS'"' _n
+            if !inlist("`term'", "__march_reference", "__prev5_reference") {
+                file write pf `"`srow' `BS'`BS'"' _n
+            }
+        }
+
+        file write pf `"`BS'midrule"' _n
+        local nrow "Observations"
+        local grow "Counties"
+        foreach matched in psm_preinsurance psm_groundwater psm_both {
+            use `pdsi_table_results', clear
+            keep if matchslug == "`matched'"
+            quietly summarize N, meanonly
+            local nstr "--"
+            if r(N) > 0 & !missing(r(mean)) {
+                local nstr : display %10.0fc r(mean)
+                local nstr = strtrim("`nstr'")
+            }
+            quietly summarize N_counties, meanonly
+            local gstr "--"
+            if r(N) > 0 & !missing(r(mean)) {
+                local gstr : display %9.0fc r(mean)
+                local gstr = strtrim("`gstr'")
+            }
+            local nrow `"`nrow' & `nstr'"'
+            local grow `"`grow' & `gstr'"'
+        }
+        file write pf `"`nrow' `BS'`BS'"' _n
+        file write pf `"`grow' `BS'`BS'"' _n
+        file write pf `"`BS'bottomrule"' _n
+        file write pf `"`BS'end{tabular}"' _n
+        file write pf `"`BS'vspace{0.15cm}"' _n
+        file write pf `"`BS'parbox{0.95`BS'textwidth}{`BS'footnotesize Notes: Dependent variable is the continuous GQR allocation share of a county. Two-way fixed-effects panel regressions include county and year effects; standard errors clustered at the county level in parentheses. The columns use the three original 1:1 propensity-score-matched, common-complete-case samples. The [-1,1) PDSI category is the omitted reference group in each family (not an estimated coefficient). Previous-five-year variables count the number of prior years in each PDSI category. `control_label'. These are auxiliary conditional associations, not did`BS'_multiplegt`BS'_stat switcher-stayer treatment-effect estimates. $^{*}$ p$<$0.10, $^{**}$ p$<$0.05, $^{***}$ p$<$0.01.}"' _n
+        file write pf `"`BS'end{table}"' _n
+        file close pf
+    restore
+end
+
+export_pdsi_bin_table, spec(nocontrols)
+export_pdsi_bin_table, spec(controls)
+
 ********************************************************************************
 * End
 ********************************************************************************
